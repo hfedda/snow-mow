@@ -1,0 +1,716 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Badge } from "@/components/ui/badge";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { CheckCircle2, Download, MapPin, Mail, Phone, Snowflake, Calendar, User, ClipboardList, Settings, Smartphone } from "lucide-react";
+
+/**
+ * SnowPro — Store‑ready MVP (Web + PWA + Capacitor stubs + Stripe stubs)
+ * ---------------------------------------------------------------------
+ * Paste this into a Vite React app. Ensure shadcn/ui is installed for imports under @/components/ui/*.
+ * Then follow the QUICK START at the bottom of this file (search for QUICK START) to build for iOS/Android.
+ *
+ * Optional packages you may want:
+ *   npm i @stripe/stripe-js            # for redirectToCheckout (used lazily)
+ *   npm i @capacitor/core @capacitor/cli @capacitor/ios @capacitor/android
+ *   npm i vite-plugin-pwa              # if you want offline caching + install prompts
+ */
+
+// --- Helpers ---
+const currency = (n) => `C$${Number(n||0).toFixed(2)}`;
+const todayIso = () => new Date().toISOString().slice(0, 10);
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+const ONE_TIME_BASE = { Small: 69, Medium: 89, Large: 119 };
+const ONE_TIME_ADDONS = { walkway: 15, salting: 12, priority: 15, corner: 20 };
+
+const SUB_TIERS = {
+  Basic: { price: 149, sla: "Within 12 hours after >5 cm snowfall" },
+  Standard: { price: 199, sla: "Within 6 hours after >5 cm snowfall" },
+  Premium: { price: 259, sla: "Within 3 hours after >3 cm snowfall + priority" },
+};
+const SUB_ADDONS = { walkway: 25, salting: 20, corner: 30 };
+
+// --- Stripe checkout stubs (replace placeholders or keep pay-on-site) ---
+// If you have Stripe Payment Links, drop them here and set ENABLED_STRIPE_LINKS = true
+const ENABLED_STRIPE_LINKS = false; // set to true when you paste your links below
+const STRIPE_PAYMENT_LINKS = {
+  oneTime: "https://buy.stripe.com/YOUR_ONETIME_LINK",
+  subBasic: "https://buy.stripe.com/YOUR_BASIC_SUB_LINK",
+  subStandard: "https://buy.stripe.com/YOUR_STANDARD_SUB_LINK",
+  subPremium: "https://buy.stripe.com/YOUR_PREMIUM_SUB_LINK",
+};
+
+// If you prefer redirectToCheckout with Price IDs, set ENABLED_STRIPE_REDIRECT = true and fill the keys
+const ENABLED_STRIPE_REDIRECT = false;
+const STRIPE_PUBLISHABLE_KEY = "pk_live_or_test_xxx"; // replace
+const STRIPE_PRICE_IDS = {
+  // For demo only: you can map dynamic pricing to a single PriceID (e.g., "Driveway Clear")
+  oneTime: "price_xxx", // mode: payment
+  subBasic: "price_basic_xxx", // mode: subscription
+  subStandard: "price_standard_xxx",
+  subPremium: "price_premium_xxx",
+};
+
+// --- PWA helpers: manifest + service worker templates (downloadable) ---
+const MANIFEST_JSON = JSON.stringify({
+  name: "SnowPro",
+  short_name: "SnowPro",
+  start_url: "/",
+  display: "standalone",
+  background_color: "#ffffff",
+  theme_color: "#0ea5e9",
+  icons: [
+    { src: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+    { src: "/icons/icon-512.png", sizes: "512x512", type: "image/png" }
+  ]
+}, null, 2);
+
+const SW_JS = `// Minimal cache-first service worker for SnowPro\nconst CACHE = 'snowpro-v1';\nself.addEventListener('install', (e) => {\n  self.skipWaiting();\n  e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/', '/index.html'])));\n});\nself.addEventListener('activate', (e) => self.clients.claim());\nself.addEventListener('fetch', (e) => {\n  e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)));\n});`;
+
+// --- Utility IO ---
+function loadBookings() {
+  try { return JSON.parse(localStorage.getItem("snowpro_bookings") || "[]"); } catch { return []; }
+}
+function saveBookings(rows) {
+  localStorage.setItem("snowpro_bookings", JSON.stringify(rows));
+}
+function download(filename, text) {
+  const el = document.createElement('a');
+  el.setAttribute('href', 'data:text/plain;charset=utf-8,' + encodeURIComponent(text));
+  el.setAttribute('download', filename);
+  el.style.display = 'none';
+  document.body.appendChild(el);
+  el.click();
+  document.body.removeChild(el);
+}
+function toCSV(rows) {
+  const head = [
+    "id","type","tier","date","timeslot","size","walkway","salting","priority","corner","name","email","phone","address","city","postal","notes","price","status","createdAt"
+  ];
+  const escape = (s) => `"${String(s ?? "").replaceAll('"', '""')}"`;
+  const body = rows.map(r => [
+    r.id, r.type, r.tier || "", r.date || "", r.timeslot || "", r.size || "",
+    r.addons?.walkway ? "yes" : "no",
+    r.addons?.salting ? "yes" : "no",
+    r.addons?.priority ? "yes" : "no",
+    r.addons?.corner ? "yes" : "no",
+    r.customer?.name || "", r.customer?.email || "", r.customer?.phone || "",
+    r.address?.line1 || "", r.address?.city || "", r.address?.postal || "", r.notes || "",
+    r.price ?? 0, r.status || "Pending",
+    new Date(r.createdAt).toLocaleString()
+  ].map(escape).join(","));
+  return [head.join(","), ...body].join("\n");
+}
+
+// --- UI Bits ---
+const Section = ({ title, icon: Icon, children, right }) => (
+  <Card className="shadow-sm border border-slate-200">
+    <CardHeader className="pb-2">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          {Icon && <Icon className="h-5 w-5" />}
+          <CardTitle className="text-lg">{title}</CardTitle>
+        </div>
+        {right}
+      </div>
+    </CardHeader>
+    <CardContent className="space-y-4">{children}</CardContent>
+  </Card>
+);
+
+const Field = ({ label, children, hint }) => (
+  <div className="grid gap-1.5">
+    <Label className="text-slate-700">{label}</Label>
+    {children}
+    {hint && <p className="text-xs text-slate-500">{hint}</p>}
+  </div>
+);
+
+// --- Main App ---
+export default function SnowProApp() {
+  const [tab, setTab] = useState("one");
+  const [size, setSize] = useState("Medium");
+  const [addons, setAddons] = useState({ walkway: true, salting: false, priority: false, corner: false });
+  const [date, setDate] = useState(todayIso());
+  const [timeslot, setTimeslot] = useState("");
+  const [tier, setTier] = useState("Standard");
+
+  const [customer, setCustomer] = useState({ name: "", email: "", phone: "" });
+  const [address, setAddress] = useState({ line1: "", city: "Calgary", postal: "" });
+  const [notes, setNotes] = useState("");
+  const [agree, setAgree] = useState(false);
+  const [showTerms, setShowTerms] = useState(false);
+
+  const [bookings, setBookings] = useState([]);
+  const [showConfirm, setShowConfirm] = useState(false);
+  const [orderId, setOrderId] = useState("");
+  const [admin, setAdmin] = useState(false);
+  const [adminKey, setAdminKey] = useState("");
+  const [statusFilter, setStatusFilter] = useState("All");
+
+  // Payment method: 'onsite' or 'stripe'
+  const [payMethod, setPayMethod] = useState('onsite');
+
+  // PWA Install prompt
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [installed, setInstalled] = useState(false);
+
+  useEffect(() => { setBookings(loadBookings()); }, []);
+  useEffect(() => { saveBookings(bookings); }, [bookings]);
+
+  // Register service worker if present
+  useEffect(() => {
+    if ('serviceWorker' in navigator) {
+      try { navigator.serviceWorker.register('/sw.js'); } catch {}
+    }
+    const onBeforeInstall = (e) => { e.preventDefault(); setInstallPrompt(e); };
+    const onAppInstalled = () => setInstalled(true);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  const oneTimePrice = useMemo(() => calcOneTimePrice(size, addons), [size, addons]);
+  const subPrice = useMemo(() => calcSubscriptionPrice(tier, addons), [tier, addons]);
+  const slots = useMemo(() => generateTimeSlots(), []);
+
+  const today = todayIso();
+
+  // rudimentary capacity: max 4 per timeslot
+  const capacity = 4;
+  const takenCount = (d, s) => bookings.filter(b => b.type === 'one_time' && b.date === d && b.timeslot === s && !['Cancelled'].includes(b.status)).length;
+
+  const canBookOne = customer.name && customer.email && customer.phone && address.line1 && timeslot && date && agree;
+  const canSubscribe = customer.name && customer.email && customer.phone && address.line1 && agree;
+
+  function calcOneTimePrice(size, addons) {
+    if (!size) return 0;
+    const base = ONE_TIME_BASE[size] || 0;
+    const extra = (addons.walkway ? ONE_TIME_ADDONS.walkway : 0)
+      + (addons.salting ? ONE_TIME_ADDONS.salting : 0)
+      + (addons.priority ? ONE_TIME_ADDONS.priority : 0)
+      + (addons.corner ? ONE_TIME_ADDONS.corner : 0);
+    return base + extra;
+  }
+  function calcSubscriptionPrice(tier, addons) {
+    if (!tier) return 0;
+    const base = SUB_TIERS[tier]?.price || 0;
+    const extra = (addons.walkway ? SUB_ADDONS.walkway : 0)
+      + (addons.salting ? SUB_ADDONS.salting : 0)
+      + (addons.corner ? SUB_ADDONS.corner : 0);
+    return base + extra;
+  }
+  function generateTimeSlots(startHour = 6, endHour = 22, stepHours = 2) {
+    const slots = [];
+    for (let h = startHour; h < endHour; h += stepHours) {
+      const start = `${String(h).padStart(2, "0")}:00`;
+      const end = `${String(Math.min(h + stepHours, 24)).padStart(2, "0")}:00`;
+      slots.push(`${start} – ${end}`);
+    }
+    return slots;
+  }
+
+  function placeOrder() {
+    const id = `SP-${new Date().getFullYear()}-${uid().toUpperCase()}`;
+    const record = {
+      id,
+      type: tab === 'one' ? 'one_time' : 'subscription',
+      tier: tab === 'sub' ? tier : null,
+      date: tab === 'one' ? date : null,
+      timeslot: tab === 'one' ? timeslot : null,
+      size,
+      addons,
+      customer,
+      address,
+      notes,
+      price: tab === 'one' ? oneTimePrice : subPrice,
+      status: 'Pending',
+      createdAt: Date.now(),
+    };
+    setBookings(prev => [record, ...prev]);
+    setOrderId(id);
+    setShowConfirm(true);
+  }
+
+  function addToCalendar() {
+    if (tab !== 'one') return;
+    const dtStart = new Date(`${date}T${(timeslot||'08:00').slice(0,5)}:00`);
+    const dtEnd = new Date(dtStart.getTime() + 2*60*60*1000);
+    const fmt = (d) => d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+    const ics = `BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//SnowPro//EN\nBEGIN:VEVENT\nUID:${orderId}@snowpro\nDTSTAMP:${fmt(new Date())}\nDTSTART:${fmt(dtStart)}\nDTEND:${fmt(dtEnd)}\nSUMMARY:SnowPro — Snow Removal\nDESCRIPTION:${customer.name} — ${address.line1}, ${address.city} — ${notes || ''}\nLOCATION:${address.line1}, ${address.city}\nEND:VEVENT\nEND:VCALENDAR`;
+    download(`${orderId}.ics`, ics);
+  }
+
+  // --- Stripe helpers ---
+  async function payWithStripe(kind) {
+    // kind: 'one_time' | 'subscription'
+    // 1) If Payment Links provided, open them directly
+    if (ENABLED_STRIPE_LINKS) {
+      const link = kind === 'one_time'
+        ? STRIPE_PAYMENT_LINKS.oneTime
+        : tier === 'Basic' ? STRIPE_PAYMENT_LINKS.subBasic
+        : tier === 'Standard' ? STRIPE_PAYMENT_LINKS.subStandard
+        : STRIPE_PAYMENT_LINKS.subPremium;
+      if (link && !link.includes('YOUR_')) {
+        window.open(link, '_blank');
+        return;
+      }
+    }
+    // 2) Fallback to redirectToCheckout (requires @stripe/stripe-js and valid Price IDs)
+    if (ENABLED_STRIPE_REDIRECT) {
+      try {
+        const { loadStripe } = await import('@stripe/stripe-js');
+        const stripe = await loadStripe(STRIPE_PUBLISHABLE_KEY);
+        const priceId = kind === 'one_time'
+          ? STRIPE_PRICE_IDS.oneTime
+          : tier === 'Basic' ? STRIPE_PRICE_IDS.subBasic
+          : tier === 'Standard' ? STRIPE_PRICE_IDS.subStandard
+          : STRIPE_PRICE_IDS.subPremium;
+        await stripe.redirectToCheckout({
+          mode: kind === 'subscription' ? 'subscription' : 'payment',
+          lineItems: [{ price: priceId, quantity: 1 }],
+          successUrl: window.location.origin + '/?paid=1',
+          cancelUrl: window.location.origin + '/?cancel=1',
+        });
+      } catch (e) {
+        alert('Stripe not configured yet. Edit STRIPE_* constants or keep Pay on site.');
+      }
+      return;
+    }
+    alert('Online payment is not enabled yet. Choose Pay on site, or configure Stripe in the code.');
+  }
+
+  function exportCSV() { download(`snowpro_bookings_${today}.csv`, toCSV(bookings)); }
+  const filtered = bookings.filter(b => (statusFilter === 'All' ? true : b.status === statusFilter));
+
+  const disabledDay = (d) => d < today;
+
+  async function handleInstall() {
+    try { await installPrompt?.prompt(); } catch {}
+  }
+
+  function downloadManifest() { download('manifest.json', MANIFEST_JSON); }
+  function downloadSW() { download('sw.js', SW_JS); }
+
+  const isNative = Boolean(window?.Capacitor?.isNativePlatform?.());
+
+  return (
+    <div className="min-h-screen bg-slate-50">
+      {/* Header */}
+      <header className="sticky top-0 z-30 backdrop-blur bg-white/80 border-b border-slate-200">
+        <div className="mx-auto max-w-6xl px-4 py-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Snowflake className="h-6 w-6" />
+            <span className="font-semibold text-xl">SnowPro</span>
+            <Badge variant="secondary" className="ml-2">MVP</Badge>
+            {isNative && <Badge className="ml-2">Native</Badge>}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" onClick={exportCSV} className="gap-2"><Download className="h-4 w-4"/> Export CSV</Button>
+            <Button variant="ghost" onClick={() => setAdmin((v) => !v)} className="gap-2"><Settings className="h-4 w-4"/> {admin ? 'Close Admin' : 'Admin'}</Button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-4 py-6 grid gap-6 md:grid-cols-3">
+        {/* Left column: booking form */}
+        <div className="md:col-span-2 space-y-6">
+          <Card className="shadow-sm border border-slate-200">
+            <CardHeader>
+              <CardTitle>Book snow removal</CardTitle>
+              <CardDescription>One-time clear or monthly subscription. Serving Calgary & area.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <Tabs value={tab} onValueChange={setTab} className="w-full">
+                <TabsList className="grid w-full grid-cols-2">
+                  <TabsTrigger value="one">One-time</TabsTrigger>
+                  <TabsTrigger value="sub">Monthly plan</TabsTrigger>
+                </TabsList>
+
+                {/* One-time tab */}
+                <TabsContent value="one" className="space-y-6 pt-4">
+                  <Section title="Property & options" icon={ClipboardList}>
+                    <div className="grid md:grid-cols-4 gap-4">
+                      <Field label="Driveway size">
+                        <Select value={size} onValueChange={setSize}>
+                          <SelectTrigger><SelectValue placeholder="Size"/></SelectTrigger>
+                          <SelectContent>
+                            {['Small','Medium','Large'].map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                      <Field label="Corner lot">
+                        <div className="flex items-center gap-3"><Switch checked={addons.corner} onCheckedChange={(v)=>setAddons(a=>({...a, corner:v}))}/><span>{addons.corner? 'Yes': 'No'}</span></div>
+                      </Field>
+                      <Field label="Walkway / sidewalk">
+                        <div className="flex items-center gap-3"><Switch checked={addons.walkway} onCheckedChange={(v)=>setAddons(a=>({...a, walkway:v}))}/><span>{addons.walkway? 'Include': 'Exclude'}</span></div>
+                      </Field>
+                      <Field label="Salting">
+                        <div className="flex items-center gap-3"><Switch checked={addons.salting} onCheckedChange={(v)=>setAddons(a=>({...a, salting:v}))}/><span>{addons.salting? 'Yes': 'No'}</span></div>
+                      </Field>
+                      <Field label="Priority window">
+                        <div className="flex items-center gap-3"><Switch checked={addons.priority} onCheckedChange={(v)=>setAddons(a=>({...a, priority:v}))}/><span>{addons.priority? 'Yes (+2h SLA)': 'No'}</span></div>
+                      </Field>
+                    </div>
+                  </Section>
+
+                  <Section title="Schedule" icon={Calendar}>
+                    <div className="grid md:grid-cols-3 gap-4">
+                      <Field label="Date" hint="Earliest available is today; past dates disabled.">
+                        <Input type="date" min={today} value={date} onChange={(e)=>setDate(e.target.value)} />
+                      </Field>
+                      <Field label="Time window">
+                        <Select value={timeslot} onValueChange={setTimeslot}>
+                          <SelectTrigger><SelectValue placeholder="Select a 2-hr window"/></SelectTrigger>
+                          <SelectContent>
+                            {slots.map(s => {
+                              const disabled = disabledDay(date) || takenCount(date, s) >= capacity;
+                              return (
+                                <SelectItem key={s} value={s} disabled={disabled}>{s} {takenCount(date, s) ? `(${capacity - takenCount(date, s)} left)` : ''}</SelectItem>
+                              );
+                            })}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                      <div className="rounded-xl bg-slate-100 p-3 text-sm">
+                        <p className="font-medium">Capacity</p>
+                        <p>Up to {capacity} bookings per 2‑hour window. Fully booked slots are disabled.</p>
+                      </div>
+                    </div>
+                  </Section>
+
+                  <Section title="Contact & address" icon={User}>
+                    <div className="grid md:grid-cols-2 gap-4">
+                      <Field label="Full name"><Input value={customer.name} onChange={(e)=>setCustomer({...customer, name:e.target.value})} placeholder="Jane Doe" /></Field>
+                      <Field label="Phone"><Input value={customer.phone} onChange={(e)=>setCustomer({...customer, phone:e.target.value})} placeholder="(587) 555‑0123" /></Field>
+                      <Field label="Email"><Input type="email" value={customer.email} onChange={(e)=>setCustomer({...customer, email:e.target.value})} placeholder="jane@example.com" /></Field>
+                      <div/>
+                      <Field label="Address"><Input value={address.line1} onChange={(e)=>setAddress({...address, line1:e.target.value})} placeholder="123 Snow St" /></Field>
+                      <Field label="City"><Input value={address.city} onChange={(e)=>setAddress({...address, city:e.target.value})} placeholder="Calgary" /></Field>
+                      <Field label="Postal code"><Input value={address.postal} onChange={(e)=>setAddress({...address, postal:e.target.value})} placeholder="T2X 1A1" /></Field>
+                      <Field label="Notes (gate code, pets, etc.)"><Input value={notes} onChange={(e)=>setNotes(e.target.value)} placeholder="Leave details here…" /></Field>
+                    </div>
+                  </Section>
+
+                  <Section title="Summary & checkout" icon={CheckCircle2}>
+                    <div className="grid md:grid-cols-2 gap-4 items-start">
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between"><span>Base ({size})</span><span>{currency(ONE_TIME_BASE[size])}</span></div>
+                        {addons.walkway && <div className="flex items-center justify-between"><span>Walkway</span><span>{currency(ONE_TIME_ADDONS.walkway)}</span></div>}
+                        {addons.salting && <div className="flex items-center justify-between"><span>Salting</span><span>{currency(ONE_TIME_ADDONS.salting)}</span></div>}
+                        {addons.priority && <div className="flex items-center justify-between"><span>Priority window</span><span>{currency(ONE_TIME_ADDONS.priority)}</span></div>}
+                        {addons.corner && <div className="flex items-center justify-between"><span>Corner lot</span><span>{currency(ONE_TIME_ADDONS.corner)}</span></div>}
+                        <div className="border-t my-2"></div>
+                        <div className="flex items-center justify-between font-semibold text-lg"><span>Total today</span><span>{currency(oneTimePrice)}</span></div>
+                        <div className="pt-2 text-sm text-slate-600">
+                          <div className="flex items-center gap-2"><Switch checked={payMethod==='stripe'} onCheckedChange={(v)=>setPayMethod(v?'stripe':'onsite')} /><span>Pay online now (Stripe)</span></div>
+                        </div>
+                      </div>
+                      <div className="space-y-3 rounded-xl border p-4">
+                        <div className="text-sm text-slate-600">By booking you agree to our <button className="underline" onClick={()=>setShowTerms(true)}>terms & privacy</button>. Weather delays may apply.</div>
+                        <div className="flex items-center gap-2">
+                          <Switch checked={agree} onCheckedChange={setAgree} /><span className="text-sm">I agree to the terms</span>
+                        </div>
+                        <Button className="w-full" size="lg" disabled={!canBookOne} onClick={()=>{placeOrder(); if(payMethod==='stripe'){payWithStripe('one_time');}}}>Confirm booking</Button>
+                        <div className="text-xs text-slate-500">Choose Pay online now to open Stripe, or pay on site. (Configure Stripe in code.)</div>
+                      </div>
+                    </div>
+                  </Section>
+                </TabsContent>
+
+                {/* Subscription tab */}
+                <TabsContent value="sub" className="space-y-6 pt-4">
+                  <Section title="Choose your plan" icon={Snowflake}>
+                    <div className="grid md:grid-cols-3 gap-4">
+                      {Object.entries(SUB_TIERS).map(([k,v]) => (
+                        <Card key={k} className={`hover:shadow transition ${tier===k? 'ring-2 ring-blue-500': ''}`} onClick={()=>setTier(k)}>
+                          <CardHeader>
+                            <CardTitle className="flex items-center justify-between">
+                              <span>{k}</span>
+                              {tier===k && <Badge>Selected</Badge>}
+                            </CardTitle>
+                            <CardDescription>{v.sla}</CardDescription>
+                          </CardHeader>
+                          <CardContent>
+                            <div className="text-3xl font-semibold">{currency(v.price)}<span className="text-base font-normal text-slate-500">/mo</span></div>
+                          </CardContent>
+                        </Card>
+                      ))}
+                    </div>
+                  </Section>
+
+                  <Section title="Property & options" icon={ClipboardList}>
+                    <div className="grid md:grid-cols-4 gap-4">
+                      <Field label="Driveway size">
+                        <Select value={size} onValueChange={setSize}>
+                          <SelectTrigger><SelectValue placeholder="Size"/></SelectTrigger>
+                          <SelectContent>
+                            {['Small','Medium','Large'].map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                      <Field label="Corner lot">
+                        <div className="flex items-center gap-3"><Switch checked={addons.corner} onCheckedChange={(v)=>setAddons(a=>({...a, corner:v}))}/><span>{addons.corner? 'Yes': 'No'}</span></div>
+                      </Field>
+                      <Field label="Walkway / sidewalk">
+                        <div className="flex items-center gap-3"><Switch checked={addons.walkway} onCheckedChange={(v)=>setAddons(a=>({...a, walkway:v}))}/><span>{addons.walkway? 'Include': 'Exclude'}</span></div>
+                      </Field>
+                      <Field label="Salting">
+                        <div className="flex items-center gap-3"><Switch checked={addons.salting} onCheckedChange={(v)=>setAddons(a=>({...a, salting:v}))}/><span>{addons.salting? 'Yes': 'No'}</span></div>
+                      </Field>
+                    </div>
+                  </Section>
+
+                  <Section title="Contact & address" icon={User}>
+                    <div className="grid md:grid-cols-2 gap-4">
+                      <Field label="Full name"><Input value={customer.name} onChange={(e)=>setCustomer({...customer, name:e.target.value})} placeholder="Jane Doe" /></Field>
+                      <Field label="Phone"><Input value={customer.phone} onChange={(e)=>setCustomer({...customer, phone:e.target.value})} placeholder="(587) 555‑0123" /></Field>
+                      <Field label="Email"><Input type="email" value={customer.email} onChange={(e)=>setCustomer({...customer, email:e.target.value})} placeholder="jane@example.com" /></Field>
+                      <div/>
+                      <Field label="Address"><Input value={address.line1} onChange={(e)=>setAddress({...address, line1:e.target.value})} placeholder="123 Snow St" /></Field>
+                      <Field label="City"><Input value={address.city} onChange={(e)=>setAddress({...address, city:e.target.value})} placeholder="Calgary" /></Field>
+                      <Field label="Postal code"><Input value={address.postal} onChange={(e)=>setAddress({...address, postal:e.target.value})} placeholder="T2X 1A1" /></Field>
+                      <Field label="Notes (gate code, pets, etc.)"><Input value={notes} onChange={(e)=>setNotes(e.target.value)} placeholder="Anything we should know…" /></Field>
+                    </div>
+                  </Section>
+
+                  <Section title="Summary & start subscription" icon={CheckCircle2}>
+                    <div className="grid md:grid-cols-2 gap-4 items-start">
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between"><span>Plan ({tier})</span><span>{currency(SUB_TIERS[tier].price)}/mo</span></div>
+                        {addons.walkway && <div className="flex items-center justify-between"><span>Walkway add‑on</span><span>{currency(SUB_ADDONS.walkway)}/mo</span></div>}
+                        {addons.salting && <div className="flex items-center justify-between"><span>Salting add‑on</span><span>{currency(SUB_ADDONS.salting)}/mo</span></div>}
+                        {addons.corner && <div className="flex items-center justify-between"><span>Corner lot add‑on</span><span>{currency(SUB_ADDONS.corner)}/mo</span></div>}
+                        <div className="border-t my-2"></div>
+                        <div className="flex items-center justify-between font-semibold text-lg"><span>Monthly total</span><span>{currency(subPrice)}/mo</span></div>
+                        <div className="pt-2 text-sm text-slate-600">
+                          <div className="flex items-center gap-2"><Switch checked={payMethod==='stripe'} onCheckedChange={(v)=>setPayMethod(v?'stripe':'onsite')} /><span>Pay online now (Stripe)</span></div>
+                        </div>
+                      </div>
+                      <div className="space-y-3 rounded-xl border p-4">
+                        <div className="text-sm text-slate-600">Billing monthly via secure link. Cancel anytime before your next cycle. Read <button className="underline" onClick={()=>setShowTerms(true)}>terms & privacy</button>.</div>
+                        <div className="flex items-center gap-2">
+                          <Switch checked={agree} onCheckedChange={setAgree} /><span className="text-sm">I agree to the terms</span>
+                        </div>
+                        <Button className="w-full" size="lg" disabled={!canSubscribe} onClick={()=>{placeOrder(); if(payMethod==='stripe'){payWithStripe('subscription');}}}>Start subscription</Button>
+                        <div className="text-xs text-slate-500">Configure Stripe in code to enable in‑app checkout, or send Payment Links.</div>
+                      </div>
+                    </div>
+                  </Section>
+                </TabsContent>
+              </Tabs>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Right column: pricing + install helpers */}
+        <div className="space-y-6">
+          <Section title="Live pricing" icon={CheckCircle2}>
+            {tab === 'one' ? (
+              <div className="space-y-1 text-slate-800">
+                <div className="flex items-center justify-between"><span>One-time total</span><span className="text-2xl font-semibold">{currency(oneTimePrice)}</span></div>
+                <div className="text-xs text-slate-500">Includes taxes where applicable. Final price shown before confirming.</div>
+              </div>
+            ) : (
+              <div className="space-y-1 text-slate-800">
+                <div className="flex items-center justify-between"><span>Subscription monthly</span><span className="text-2xl font-semibold">{currency(subPrice)}</span></div>
+                <div className="text-xs text-slate-500">SLA: {SUB_TIERS[tier].sla}</div>
+              </div>
+            )}
+          </Section>
+
+          <Section title="Install app (PWA)" icon={Smartphone} right={
+            <Badge variant="secondary">{installed? 'Installed' : installPrompt? 'Available' : 'Not available'}</Badge>
+          }>
+            <div className="grid gap-2 text-sm">
+              <div>Turn this website into an app: click Install below, then add icons in your project.</div>
+              <div className="flex gap-2">
+                <Button onClick={handleInstall} disabled={!installPrompt}>Install</Button>
+                <Button variant="outline" onClick={downloadManifest} className="gap-2"><Download className="h-4 w-4"/> manifest.json</Button>
+                <Button variant="outline" onClick={downloadSW} className="gap-2"><Download className="h-4 w-4"/> service-worker.js</Button>
+              </div>
+              <div className="text-xs text-slate-500">Place files at the web root (e.g., public/). Register SW at "/sw.js".</div>
+            </div>
+          </Section>
+
+          <Section title="Service area" icon={MapPin}>
+            <div className="text-sm text-slate-700">
+              Calgary, Airdrie, Chestermere, Okotoks, and nearby communities. For other locations, add details in notes.
+            </div>
+          </Section>
+        </div>
+      </main>
+
+      {/* Admin drawer (inline) */}
+      {admin && (
+        <div className="border-t bg-white">
+          <div className="mx-auto max-w-6xl px-4 py-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2"><Settings className="h-4 w-4"/><span className="font-semibold">Admin panel</span></div>
+              <div className="flex items-center gap-2">
+                <Input placeholder="passcode (snowadmin)" className="w-48" value={adminKey} onChange={(e)=>setAdminKey(e.target.value)} />
+                <Select value={statusFilter} onValueChange={setStatusFilter}>
+                  <SelectTrigger className="w-40"><SelectValue placeholder="Status filter"/></SelectTrigger>
+                  <SelectContent>
+                    {['All','Pending','Confirmed','Completed','Cancelled'].map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <Button variant="outline" onClick={()=>download(`snowpro_bookings_${today}.csv`, toCSV(bookings))} className="gap-2"><Download className="h-4 w-4"/> Export CSV</Button>
+              </div>
+            </div>
+            {adminKey !== 'snowadmin' ? (
+              <div className="text-sm text-slate-600">Enter the passcode to view bookings.</div>
+            ) : (
+              <div className="grid gap-3">
+                {filtered.length === 0 && <div className="text-sm text-slate-600">No bookings yet.</div>}
+                {filtered.map(b => (
+                  <Card key={b.id} className="border-slate-200">
+                    <CardHeader className="pb-2">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Badge variant="secondary">{b.type === 'one_time' ? 'One-time' : `Sub: ${b.tier}`}</Badge>
+                          <span className="font-semibold">{b.id}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Badge className="bg-slate-900">{currency(b.price)}{b.type==='subscription' && '/mo'}</Badge>
+                          <Select value={b.status} onValueChange={(v)=>setBookings(rows=>rows.map(r=>r.id===b.id?{...r,status:v}:r))}>
+                            <SelectTrigger className="w-36"><SelectValue/></SelectTrigger>
+                            <SelectContent>
+                              {['Pending','Confirmed','Completed','Cancelled'].map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                    </CardHeader>
+                    <CardContent className="text-sm grid md:grid-cols-4 gap-2">
+                      <div>
+                        <div className="text-slate-500">When</div>
+                        <div>{b.type==='one_time' ? `${b.date} • ${b.timeslot}` : 'After snow events'}</div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Property</div>
+                        <div>{b.size}{b.addons?.corner ? ' • Corner lot' : ''}</div>
+                        <div>{b.addons?.walkway ? 'Walkway' : 'No walkway'} • {b.addons?.salting ? 'Salting' : 'No salting'}</div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Customer</div>
+                        <div>{b.customer?.name}</div>
+                        <div>{b.customer?.phone}</div>
+                        <div>{b.customer?.email}</div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Address</div>
+                        <div>{b.address?.line1}</div>
+                        <div>{b.address?.city} {b.address?.postal}</div>
+                        <div className="text-slate-500">Created {new Date(b.createdAt).toLocaleString()}</div>
+                      </div>
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation modal */}
+      <Dialog open={showConfirm} onOpenChange={setShowConfirm}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>You're booked!</DialogTitle>
+            <DialogDescription>Order <span className="font-mono font-semibold">{orderId}</span> was created. We'll send confirmation shortly.</DialogDescription>
+          </DialogHeader>
+          {tab === 'one' && (
+            <div className="rounded-lg border p-3 text-sm">
+              <div className="flex items-center justify-between"><span>Date</span><span>{date}</span></div>
+              <div className="flex items-center justify-between"><span>Time window</span><span>{timeslot}</span></div>
+              <div className="flex items-center justify-between"><span>Total</span><span className="font-semibold">{currency(oneTimePrice)}</span></div>
+            </div>
+          )}
+          {tab === 'sub' && (
+            <div className="rounded-lg border p-3 text-sm">
+              <div className="flex items-center justify-between"><span>Plan</span><span>{tier}</span></div>
+              <div className="flex items-center justify-between"><span>Monthly</span><span className="font-semibold">{currency(subPrice)}/mo</span></div>
+            </div>
+          )}
+          <DialogFooter className="flex items-center justify-between gap-2">
+            {tab === 'one' ? (
+              <Button variant="outline" onClick={addToCalendar} className="gap-2"><Calendar className="h-4 w-4"/> Add to calendar</Button>
+            ) : <div/>}
+            <Button onClick={()=>setShowConfirm(false)}>Done</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Terms/Privacy modal */}
+      <Dialog open={showTerms} onOpenChange={setShowTerms}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Terms & Privacy (sample)</DialogTitle>
+            <DialogDescription>Replace with your real policy and add the URL to your store listings.</DialogDescription>
+          </DialogHeader>
+          <div className="text-sm space-y-2 max-h-64 overflow-auto">
+            <p><strong>Service scope:</strong> Snow removal for residential driveways and walkways within the posted service area. Severe weather may affect ETAs.</p>
+            <p><strong>Payments:</strong> You may pay on site or online via Stripe. Subscriptions renew monthly until canceled.</p>
+            <p><strong>Data:</strong> We store your contact/address to fulfill services and keep booking records. We never sell personal data.</p>
+            <p><strong>Cancellation:</strong> One-time bookings refundable up to 12 hours before the selected window.</p>
+            <p><strong>Damage/Liability:</strong> Report any concerns within 24 hours. We are insured; exclusions may apply for pre‑existing damage.</p>
+            <p className="text-xs text-slate-500">This is placeholder copy.</p>
+          </div>
+          <DialogFooter>
+            <Button onClick={()=>setShowTerms(false)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Footer */}
+      <footer className="border-t bg-white">
+        <div className="mx-auto max-w-6xl px-4 py-6 text-xs text-slate-500">
+          © {new Date().getFullYear()} SnowPro. Pricing is sample for MVP. Replace with your actual rates & policies.
+        </div>
+      </footer>
+
+      {/**
+       *  QUICK START (Capacitor + PWA)
+       *  ---------------------------------
+       *  # Create the project
+       *  npm create vite@latest snowpro-mobile -- --template react
+       *  cd snowpro-mobile && npm i
+       *  
+       *  # Install UI deps
+       *  npm i tailwindcss postcss autoprefixer lucide-react class-variance-authority
+       *  npx tailwindcss init -p
+       *  # (optional) shadcn: npx shadcn@latest init && npx shadcn@latest add card button input label tabs select switch badge dialog
+       *
+       *  # Stripe (optional)
+       *  npm i @stripe/stripe-js
+       *  // Edit the STRIPE_* constants above.
+       *
+       *  # Add PWA files
+       *  // Click the buttons in the "Install app (PWA)" panel to download manifest.json and sw.js
+       *  // Put them in your /public folder and add <link rel="manifest" href="/manifest.json"/> in index.html
+       *
+       *  # Build web assets
+       *  npm run build
+       *
+       *  # Capacitor wrapper
+       *  npm i @capacitor/core @capacitor/cli @capacitor/ios @capacitor/android
+       *  npx cap init "SnowPro" com.yourcompany.snowpro --web-dir=dist
+       *  npx cap add ios && npx cap add android
+       *  npx cap copy
+       *  npx cap open ios   # Xcode (archive for TestFlight/App Store)
+       *  npx cap open android # Android Studio (build .aab for Play Console)
+       */}
+    </div>
+  );
+}
